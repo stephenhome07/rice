@@ -46,12 +46,44 @@
       border: 1px solid var(--border);
     }
     .tab {
+      position: relative;
       flex: 1; min-width: 90px; padding: 10px 12px; border: none; background: transparent;
       border-radius: 8px; font-weight: 500; cursor: pointer; font-size: .9rem;
       color: var(--muted); transition: all .15s;
     }
     .tab.active { background: var(--primary); color: white; }
     .tab:hover:not(.active) { background: #f0ebe3; }
+    .tab-debt-badge {
+      display: none;
+      position: absolute; top: 3px; right: 5px;
+      background: #dc2626; color: #fff;
+      font-size: .72rem; font-weight: 700; line-height: 1.25;
+      padding: 1px 6px; border-radius: 999px;
+      box-shadow: 0 1px 4px rgba(220,38,38,.45);
+      pointer-events: none;
+    }
+    .tab.active .tab-debt-badge {
+      background: #fff; color: var(--primary);
+    }
+    .upcoming-mini-box {
+      background: #faf8f5; border: 1px solid var(--border); border-radius: 10px;
+      padding: 10px 12px; font-size: .83rem;
+    }
+    .upcoming-mini-title {
+      font-weight: 700; color: var(--text); margin-bottom: 6px;
+      display: flex; justify-content: space-between; align-items: center;
+      font-size: .84rem;
+    }
+    .upcoming-mini-list { display: flex; flex-direction: column; gap: 4px; }
+    .upcoming-mini-row {
+      display: flex; align-items: center; gap: 6px; padding: 3px 6px;
+      border-radius: 6px; cursor: pointer; transition: background .12s;
+    }
+    .upcoming-mini-row:hover { background: #f0ebe3; }
+    .upcoming-mini-row.active-day { background: #fef2f2; outline: 1px solid #fecaca; }
+    .upcoming-mini-date { font-weight: 600; min-width: 78px; color: #444; white-space: nowrap; }
+    .upcoming-mini-meal { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    .upcoming-mini-empty { color: #9ca3af; font-style: italic; }
     .panel { display: none; }
     .panel.active { display: block; }
     .card {
@@ -312,7 +344,7 @@
       <button class="tab active" data-tab="order">落單</button>
       <button class="tab" data-tab="orders">今日訂單</button>
       <button class="tab" data-tab="overview">總覽</button>
-      <button class="tab" data-tab="payment">欠款</button>
+      <button class="tab" data-tab="payment" id="tabBtnPayment">欠款<span class="tab-debt-badge" id="userDebtTabBadge"></span></button>
       <button class="tab" data-tab="export">匯出 WhatsApp</button>
       <button class="tab" data-tab="admin">管理</button>
     </div>
@@ -338,8 +370,22 @@
 
       <div class="card">
         <h2>2. 選擇日子</h2>
-        <label>訂哪一日的飯？</label>
-        <select id="orderDate"></select>
+        <div class="row" style="align-items:start">
+          <div>
+            <label>訂哪一日的飯？</label>
+            <select id="orderDate"></select>
+            <p id="selectedDaySelfHint" style="font-size:.8rem;margin-top:6px;color:var(--muted)"></p>
+          </div>
+          <div class="upcoming-mini-box" id="userUpcomingBox">
+            <div class="upcoming-mini-title">
+              <span id="userUpcomingTitle">📅 未來 5 日預訂紀錄</span>
+              <span id="userUpcomingCount" style="font-size:.75rem;color:var(--muted)"></span>
+            </div>
+            <div class="upcoming-mini-list" id="userUpcomingList">
+              <span style="color:var(--muted);font-size:.8rem">輸入上方 Initial 後，即時顯示你未來 5 日已訂餐單</span>
+            </div>
+          </div>
+        </div>
       </div>
 
       <div class="card">
@@ -874,6 +920,7 @@
         od.onchange = function() {
           renderMeals();
           updateOrderLockBanner();
+          refreshPersonalStatusUI();
         };
       }
       // Email 通知日子同步
@@ -906,7 +953,16 @@
           if (tab.dataset.tab === 'order') { loadRemoteSettings(); updateOrderLockBanner(); }
           if (tab.dataset.tab === 'orders') loadOrders();
           if (tab.dataset.tab === 'overview') loadOverview();
-          if (tab.dataset.tab === 'payment') loadDebts();
+          if (tab.dataset.tab === 'payment') {
+            loadDebts().then(() => {
+              const curIni = (document.getElementById('userInitial')?.value || '').trim().toUpperCase();
+              const pSel = document.getElementById('debtPersonSelect');
+              if (curIni && pSel && [...pSel.options].some(o => o.value === curIni) && !pSel.value) {
+                pSel.value = curIni;
+                onDebtFilterChange();
+              }
+            });
+          }
           if (tab.dataset.tab === 'export') generateExport();
         });
       });
@@ -928,13 +984,17 @@
       if (dn) dn.addEventListener('change', saveDrinkPrefFromForm);
 
       const ini = document.getElementById('userInitial');
-      ini.addEventListener('change', () => applyDrinkPrefForInitial());
-      ini.addEventListener('blur', () => applyDrinkPrefForInitial());
-      // 用 datalist 選完有時只觸發 input
+      const onIniUpdate = () => {
+        applyDrinkPrefForInitial();
+        refreshPersonalStatusUI();
+      };
+      ini.addEventListener('change', onIniUpdate);
+      ini.addEventListener('blur', onIniUpdate);
       let _iniTimer = null;
       ini.addEventListener('input', () => {
+        refreshPersonalStatusUI();
         clearTimeout(_iniTimer);
-        _iniTimer = setTimeout(() => applyDrinkPrefForInitial(), 400);
+        _iniTimer = setTimeout(onIniUpdate, 350);
       });
     }
 
@@ -989,6 +1049,132 @@
       }
       if (p.drinkNote != null) document.getElementById('drinkNote').value = p.drinkNote;
       calcPrice();
+    }
+
+    /** 更新「未來 5 日已訂飯概覽」及「欠款分頁按鈕右上角金額徽章」 */
+    function getBestAllOrdersPool() {
+      const byId = new Map();
+      (localOrders || []).forEach(o => { if (o && o.id) byId.set(String(o.id), o); });
+      (_debtAllOrders || []).forEach(o => { if (o && o.id) byId.set(String(o.id), o); });
+      return Array.from(byId.values());
+    }
+
+    function selectOrderDateQuick(dk) {
+      const sel = document.getElementById('orderDate');
+      if (!sel) return;
+      if ([...sel.options].some(o => o.value === dk && !o.disabled)) {
+        sel.value = dk;
+        if (sel.onchange) sel.onchange();
+      }
+    }
+
+    function refreshPersonalStatusUI() {
+      const iniEl = document.getElementById('userInitial');
+      const initial = (iniEl ? iniEl.value : '').trim().toUpperCase();
+      const badge = document.getElementById('userDebtTabBadge');
+      const listEl = document.getElementById('userUpcomingList');
+      const titleEl = document.getElementById('userUpcomingTitle');
+      const countEl = document.getElementById('userUpcomingCount');
+      const selfHint = document.getElementById('selectedDaySelfHint');
+      const curSelectedDate = (document.getElementById('orderDate') || {}).value || '';
+
+      if (!initial) {
+        if (badge) { badge.style.display = 'none'; badge.textContent = ''; }
+        if (titleEl) titleEl.textContent = '📅 未來 5 日預訂紀錄';
+        if (countEl) countEl.textContent = '';
+        if (listEl) listEl.innerHTML = '<span style="color:var(--muted);font-size:.8rem">輸入上方 Initial 後，即時顯示你未來 5 日已訂餐單</span>';
+        if (selfHint) selfHint.textContent = '';
+        return;
+      }
+
+      const allPool = getBestAllOrdersPool();
+      const dayCounts = dayCountMapFromOrders(allPool);
+
+      // [1] 計算該 Initial 的未付欠款總額（已計批量優惠），只顯示金額於「欠款」按鈕右上角
+      const myUnpaid = allPool.filter(o => !o.paid && String(o.initial || '').trim().toUpperCase() === initial);
+      const myDebtSum = myUnpaid.reduce((sum, o) => sum + effectiveOrderTotal(o, dayCounts), 0);
+      if (badge) {
+        if (myDebtSum > 0) {
+          badge.textContent = '$' + myDebtSum;
+          badge.style.display = 'inline-block';
+        } else {
+          badge.textContent = '';
+          badge.style.display = 'none';
+        }
+      }
+
+      // [2] 未來 5 個供餐日預訂概覽（優先跟隨菜單開放日子；若菜單未載入則顯示未來 5 個工作日）
+      const today = toDateKey(new Date());
+      let upcomingDates = Object.keys(MENUS || {})
+        .filter(d => d && d !== '*' && d !== 'FIXED' && d !== '每天' && d >= today)
+        .sort()
+        .slice(0, 5);
+
+      if (!upcomingDates.length) {
+        const base = new Date();
+        let dCursor = new Date(base.getFullYear(), base.getMonth(), base.getDate(), 12, 0, 0);
+        while (upcomingDates.length < 5) {
+          if (dCursor.getDay() !== 0 && dCursor.getDay() !== 6) {
+            upcomingDates.push(toDateKey(dCursor));
+          }
+          dCursor = new Date(dCursor.getTime() + 86400000);
+        }
+      }
+
+      const myOrdersByDate = {};
+      allPool.forEach(o => {
+        if (String(o.initial || '').trim().toUpperCase() !== initial) return;
+        const dk = normalizeDate(o.date) || o.date;
+        if (!dk) return;
+        if (!myOrdersByDate[dk]) myOrdersByDate[dk] = [];
+        myOrdersByDate[dk].push(o);
+      });
+
+      if (titleEl) titleEl.textContent = `📅 ${initial} 未來 ${upcomingDates.length} 日預訂`;
+      let orderedDaysCount = 0;
+      const daysShort = ['日','一','二','三','四','五','六'];
+
+      const rowsHtml = upcomingDates.map(dk => {
+        const dt = new Date(dk + 'T12:00:00');
+        const shortLabel = isNaN(dt.getTime())
+          ? dk.slice(5)
+          : `${dt.getMonth() + 1}/${dt.getDate()} (${daysShort[dt.getDay()]})`;
+        const list = myOrdersByDate[dk] || [];
+        if (list.length) orderedDaysCount++;
+        const isSel = dk === curSelectedDate;
+        if (list.length) {
+          const summary = list.map(o => `${o.mealCode}.${o.mealName}`).join('、');
+          const safeTitle = summary.replace(/"/g, '&quot;').replace(/</g, '&lt;');
+          const safeText = summary.replace(/</g, '&lt;');
+          return `<div class="upcoming-mini-row ${isSel ? 'active-day' : ''}" onclick="selectOrderDateQuick('${dk}')" title="點擊切換至此日｜已訂：${safeTitle}">
+            <span class="upcoming-mini-date">✅ ${shortLabel}</span>
+            <span class="upcoming-mini-meal" style="color:#065f46;font-weight:600">${safeText}</span>
+          </div>`;
+        } else {
+          return `<div class="upcoming-mini-row ${isSel ? 'active-day' : ''}" onclick="selectOrderDateQuick('${dk}')" title="點擊切換至此日落單">
+            <span class="upcoming-mini-date">⚪ ${shortLabel}</span>
+            <span class="upcoming-mini-meal upcoming-mini-empty">未訂</span>
+          </div>`;
+        }
+      }).join('');
+
+      if (countEl) countEl.textContent = `已訂 ${orderedDaysCount}/${upcomingDates.length} 日`;
+      if (listEl) listEl.innerHTML = rowsHtml;
+
+      if (selfHint) {
+        const curList = myOrdersByDate[curSelectedDate] || [];
+        if (curList.length) {
+          selfHint.style.color = 'var(--success)';
+          selfHint.style.fontWeight = '600';
+          selfHint.textContent = `✅ 你（${initial}）呢日已訂：${curList.map(o => o.mealCode + '.' + o.mealName).join('、')}`;
+        } else if (curSelectedDate) {
+          selfHint.style.color = 'var(--muted)';
+          selfHint.style.fontWeight = '400';
+          selfHint.textContent = `ℹ️ 你（${initial}）呢日仲未落單`;
+        } else {
+          selfHint.textContent = '';
+        }
+      }
     }
 
     /** 從訂單字串還原，例如「凍奶茶（少冰・少糖） 走茶漬」 */
@@ -1539,6 +1725,7 @@
 
       // 本地儲存
       localOrders.push(order);
+      if (Array.isArray(_debtAllOrders)) _debtAllOrders.push(order);
       localStorage.setItem('lunch_orders', JSON.stringify(localOrders));
 
       // 如果有 API，同步到 Sheets
@@ -1572,6 +1759,7 @@
       if (packReset) packReset.value = '1';
       applyDrinkPrefForInitial();
       calcPrice();
+      refreshPersonalStatusUI();
       } finally {
         _submitting = false;
         showSubmitOverlay(false);
@@ -1642,6 +1830,7 @@
       if (!orders.length) {
         tbody.innerHTML = '<tr><td colspan="6" style="text-align:center;color:#999">此日暫無訂單</td></tr>';
         document.getElementById('orderStats').innerHTML = '';
+        refreshPersonalStatusUI();
         return;
       }
 
@@ -1684,6 +1873,7 @@
       `;
       }).join('');
       if (filterSel) filterSel.disabled = false;
+      refreshPersonalStatusUI();
     }
 
     function normalizeOrder(o) {
@@ -1932,6 +2122,7 @@
 
       populateDebtFilters();
       renderDebtPersonDetail();
+      refreshPersonalStatusUI();
     }
 
     function populateDebtFilters() {
